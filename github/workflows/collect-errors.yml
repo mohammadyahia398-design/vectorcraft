@@ -1,0 +1,182 @@
+name: Collect Errors
+
+# شغّله يدوياً: Actions ← Collect Errors ← Run workflow.
+# عند وجود أخطاء يظهر الـ run بعلامة ✗ حمراء. افتحه ثم اضغط Summary (على اليسار)،
+# وستجد كل خطأ في قسم خاص، وفي أعلاه مربع جاهز للنسخ.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = أخطاء البناء فقط، clippy = أخطاء + ملاحظات جودة الكود"
+        type: choice
+        options:
+          - check
+          - clippy
+        default: check
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    name: collect errors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (needs 1.95 or newer)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev \
+            libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run cargo and keep its messages
+        id: cargo
+        shell: bash
+        run: |
+          set +e
+          rustc --version > rustc-version.txt
+          if [ "$MODE" = "clippy" ]; then SUB=clippy; else SUB=check; fi
+          cargo $SUB --all-targets --message-format=json > cargo-out.json 2> cargo-err.txt
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Build the error report (this step turns red when there are errors)
+        if: always()
+        env:
+          EXIT_CODE: ${{ steps.cargo.outputs.exit_code }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          MODE = os.environ.get("MODE", "check")
+          EXIT = int(os.environ.get("EXIT_CODE", "0") or 0)
+          MAX_DETAILED = 100
+          MAX_RENDERED = 4000
+
+          NOISE = re.compile(r"^(aborting due to|\d+ warnings? emitted|.*generated \d+ warnings?|.*due to \d+ previous errors?)", re.I)
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as f:
+                      return f.read()
+              except OSError:
+                  return ""
+
+          items, seen = [], set()
+          for line in read("cargo-out.json").splitlines():
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              try:
+                  obj = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if obj.get("reason") != "compiler-message":
+                  continue
+              msg = obj.get("message") or {}
+              level = msg.get("level")
+              if level not in ("error", "warning") or (level == "warning" and MODE != "clippy"):
+                  continue
+              text = msg.get("message", "")
+              if NOISE.match(text):
+                  continue
+              spans = msg.get("spans") or []
+              primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else None)
+              where = f'{primary["file_name"]}:{primary["line_start"]}:{primary["column_start"]}' if primary else "(no file)"
+              code = (msg.get("code") or {}).get("code") or ""
+              key = (level, text, where)
+              if key in seen:
+                  continue
+              seen.add(key)
+              items.append({
+                  "level": level,
+                  "where": where,
+                  "code": code,
+                  "crate": (obj.get("target") or {}).get("name", "?"),
+                  "text": text,
+                  "rendered": (msg.get("rendered") or text).rstrip(),
+              })
+
+          errors = [i for i in items if i["level"] == "error"]
+          warnings = [i for i in items if i["level"] == "warning"]
+          stderr_txt = read("cargo-err.txt")
+          rustc = read("rustc-version.txt").strip()
+          failed = EXIT != 0 or bool(items)
+
+          out = []
+          if not failed:
+              out.append(f"# ✅ No errors found (mode: {MODE})\n")
+              out.append(f"`{rustc}`\n")
+          else:
+              label = "finding(s)" if MODE == "clippy" else "error(s)"
+              if items:
+                  out.append(f"# 🔴 {len(items)} {label} found (mode: {MODE})\n")
+              else:
+                  out.append(f"# 🔴 The build failed (mode: {MODE})\n")
+              out.append(f"`{rustc}` · cargo exit code: {EXIT}\n")
+              if items:
+                  out.append("## 📋 Copy this block and send it to Claude\n")
+                  block = []
+                  for n, i in enumerate(items[:40], 1):
+                      first = i["text"].splitlines()[0][:200]
+                      tag = f" [{i['code']}]" if i["code"] else ""
+                      block.append(f"{n}. {i['where']}{tag} ({i['crate']}) {first}")
+                  if len(items) > 40:
+                      block.append(f"... and {len(items) - 40} more (see the sections below)")
+                  out.append("```text\n" + "\n".join(block) + "\n```\n")
+              for n, i in enumerate(items[:MAX_DETAILED], 1):
+                  icon = "❌" if i["level"] == "error" else "⚠️"
+                  out.append(f"## {icon} {n} — `{i['where']}`\n")
+                  meta = f"Crate: `{i['crate']}`"
+                  if i["code"]:
+                      meta += f" · Code: `{i['code']}`"
+                  out.append(meta + "\n")
+                  r = i["rendered"]
+                  if len(r) > MAX_RENDERED:
+                      r = r[:MAX_RENDERED] + "\n... (cut)"
+                  out.append("```text\n" + r + "\n```\n")
+              if len(items) > MAX_DETAILED:
+                  out.append(f"_{len(items) - MAX_DETAILED} more not shown._\n")
+              if not items:
+                  tail = "\n".join(stderr_txt.splitlines()[-80:])
+                  out.append("## ❌ The build failed without compiler messages\n")
+                  out.append("Usually a download, linker, or build-script problem. Last lines:\n")
+                  out.append("```text\n" + tail + "\n```\n")
+              else:
+                  extra = [l for l in stderr_txt.splitlines() if l.startswith("error")]
+                  extra = [l for l in extra if not NOISE.match(re.sub(r"^error:\s*", "", l))]
+                  if extra:
+                      out.append("<details><summary>Other cargo messages</summary>\n\n```text\n" + "\n".join(extra[:30]) + "\n```\n</details>\n")
+
+          report = "\n".join(out)
+          if len(report.encode()) > 900_000:
+              report = report[:850_000] + "\n\n... (report cut)"
+          with open("errors-report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+              f.write(report + "\n")
+          print(report[:3000])
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Keep the report as a file too
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: errors-report
+          path: errors-report.md
+          if-no-files-found: ignore
+          retention-days: 14
