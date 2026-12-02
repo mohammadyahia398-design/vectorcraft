@@ -1,0 +1,178 @@
+name: Apply ZIP and Build
+
+# ارفع أي ملف ZIP (بأي اسم) إلى جذر المستودع أو إلى مجلد incoming/ :
+# 1) يُفك الضغط ويُنقل كل ملف إلى مساره الصحيح داخل المشروع
+# 2) يُحذف الـ ZIP ويُحفظ التغيير (commit) تلقائياً
+# 3) يُبنى التطبيق وتجد النتيجة في Artifacts
+on:
+  push:
+    paths:
+      - "*.zip"
+      - "incoming/*.zip"
+  workflow_dispatch:
+
+concurrency:
+  group: apply-zip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: unzip and place files
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip and move files to their paths
+        run: |
+          python3 - <<'PY'
+          import os, sys, zipfile, pathlib, subprocess, posixpath
+
+          root = pathlib.Path(".").resolve()
+          summary = []
+          warnings = []
+
+          def log(msg):
+              print(msg)
+              summary.append(msg)
+
+          def warn(msg):
+              print("::warning::" + msg)
+              warnings.append(msg)
+              summary.append("⚠️ " + msg)
+
+          tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout.splitlines()
+          tracked = [t for t in tracked if not t.lower().endswith(".zip")]
+          top_dirs = {t.split("/")[0] for t in tracked if "/" in t}
+
+          zips = sorted({p for pat in ("*.zip", "incoming/*.zip") for p in root.glob(pat)})
+          if not zips:
+              log("No zip files found.")
+          JUNK = ("__MACOSX/", ".DS_Store", "Thumbs.db")
+
+          def clean(name):
+              name = name.replace("\\", "/")
+              if name.endswith("/") or any(j in name for j in JUNK):
+                  return None
+              parts = [p for p in name.split("/") if p not in ("", ".")]
+              if not parts or ".." in parts or name.startswith("/") or (len(parts[0]) == 2 and parts[0][1] == ":"):
+                  warn(f"Unsafe path skipped: {name}")
+                  return None
+              return parts
+
+          def resolve(rel):
+              """Return the repo path for an entry, or None when it is ambiguous."""
+              if (root / rel).exists():
+                  return rel
+              hits = [t for t in tracked if t == rel or t.endswith("/" + rel)]
+              if len(hits) == 1:
+                  return hits[0]
+              if len(hits) > 1:
+                  warn(f"Ambiguous (matches {len(hits)} files), skipped: {rel} -> " + ", ".join(hits[:4]))
+                  return None
+              return rel  # a new file: keep the path the zip gives it
+
+          for z in zips:
+              log(f"### {z.relative_to(root)}")
+              try:
+                  zf = zipfile.ZipFile(z)
+              except zipfile.BadZipFile:
+                  warn(f"Not a valid zip, left in place: {z.name}")
+                  continue
+              entries = []
+              for info in zf.infolist():
+                  parts = clean(info.filename)
+                  if parts:
+                      entries.append((info, parts))
+              if entries and len({p[0] for _, p in entries}) == 1 and all(len(p) > 1 for _, p in entries):
+                  wrapper = entries[0][1][0]
+                  if not wrapper.startswith(".") and wrapper not in top_dirs and not (root / wrapper).exists():
+                      log(f"Stripped wrapper folder: {wrapper}/")
+                      entries = [(i, p[1:]) for i, p in entries]
+              done = 0
+              for info, parts in entries:
+                  rel = resolve("/".join(parts))
+                  if rel is None:
+                      continue
+                  if rel.startswith(".git/") or rel.startswith(".github/workflows/"):
+                      warn(f"Not allowed to change workflows/git data with the default token, skipped: {rel}")
+                      continue
+                  dest = root / rel
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as src, open(dest, "wb") as out:
+                      out.write(src.read())
+                  log(f"- `{rel}`")
+                  done += 1
+              zf.close()
+              log(f"Placed {done} file(s).")
+              z.unlink()
+
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+              f.write("\n".join(summary) + "\n")
+          PY
+
+      - name: Commit the result
+        run: |
+          git config user.name "zip-bot"
+          git config user.email "zip-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing to commit."
+          else
+            git commit -m "Apply uploaded zip files"
+            git push
+          fi
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: apply
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            bin: vectorcraft.exe
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            bin: vectorcraft
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Install Rust (needs 1.95 or newer)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev \
+            libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p vectorcraft
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p out/vectorcraft-${{ matrix.name }}
+          cp "target/release/${{ matrix.bin }}" out/vectorcraft-${{ matrix.name }}/
+          cp LICENSE-MIT LICENSE-APACHE NOTICE out/vectorcraft-${{ matrix.name }}/
+          cp -r examples out/vectorcraft-${{ matrix.name }}/examples
+
+      - name: Upload (GitHub wraps it in a downloadable .zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-${{ matrix.name }}
+          path: out/vectorcraft-${{ matrix.name }}
+          retention-days: 14
